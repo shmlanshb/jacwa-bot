@@ -575,6 +575,63 @@ bot_token = _BOT_CONFIG["bot_token"]
 SESSION_NAME = _data_path("telegram_bot_session")
 client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
 
+# ---- ردود المستخدم: بعض تطبيقات تليجرام ترسل الأرقام والروابط بخط منسق، فيصبح .text مثل **50**
+from telethon.tl import types as _tltypes
+from telethon.tl.custom.conversation import Conversation as _Conversation
+
+_STYLE_ENTITIES = tuple(getattr(_tltypes, "MessageEntity" + n) for n in (
+    "Bold", "Italic", "Underline", "Strike", "Code", "Pre", "Spoiler", "Blockquote",
+    "Url", "Mention", "Phone", "BotCommand", "Hashtag", "BankCard"))
+_INVISIBLE_CHARS = re.compile("[\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_orig_get_response = _Conversation.get_response
+
+
+def _plain_input(msg):
+    """يجعل .text نصاً بلا تنسيق للإدخالات القصيرة (رقم، رابط، معرف). النصوص الطويلة تبقى كما هي."""
+    clean = _INVISIBLE_CHARS.sub("", msg.raw_text or "").strip()
+    if not clean or not all(isinstance(e, _STYLE_ENTITIES) for e in msg.entities or []):
+        return
+    if all(re.fullmatch(r"\S+|\+?[\d ()-]+", line.strip()) for line in clean.splitlines() if line.strip()):
+        msg._text = clean
+
+
+def _get_response_plain(self, *args, **kwargs):
+    pending = _orig_get_response(self, *args, **kwargs)
+
+    async def result():
+        msg = await pending
+        if re.match(r"/start(?:\s|$)", msg.raw_text or ""):
+            raise asyncio.CancelledError  # /start يلغي العملية ولا يُقرأ كإدخال
+        _plain_input(msg)
+        return msg
+
+    return result()
+
+
+_Conversation.get_response = _get_response_plain
+
+
+def _cancel_waiting_conversations(chat_id):
+    """يلغي العمليات التي تنتظر رداً من المستخدم فقط، ولا يلمس العمليات الجارية."""
+    conversations = client._conversations.get(chat_id, set())
+    for conv in list(conversations):
+        if conv._pending_responses or conv._custom:
+            conv.cancel()
+            conversations.discard(conv)
+
+
+# تُسجَّل قبل باقي المعالجات حتى تُغلق العملية القديمة قبل فتح الجديدة
+@client.on(events.NewMessage(incoming=True, pattern=r"^/start(?:\s|$)"))
+async def _cancel_on_start(event):
+    _cancel_waiting_conversations(event.chat_id)
+
+
+@client.on(events.CallbackQuery())
+async def _cancel_on_button(event):
+    # أزرار تُضغط من داخل العملية نفسها، أو تتحكم بنقل جارٍ
+    if not (event.data or b"").startswith((b"addacc_", b"welcome_keep_media", b"welcome_drop_media", b"transfer_")):
+        _cancel_waiting_conversations(event.chat_id)
+
 
 def _load_json_file(path, default):
     try:
